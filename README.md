@@ -177,6 +177,8 @@ usb=none    # set the USB configuration to `none` (no MTP/ADB data functions)
 
 Writes go through `resetprop` (never `SystemProperties.set`), because `ro.*` properties are read-only once init has set them and a plain set would silently fail; `resetprop` also edits the property area directly, leaving no detectable "property changed" trace. Remove a line and reboot to stop spoofing that property. The module ships a default file with a sensible set of bootloader/root and build-state properties plus the `adb=off` / `usb=none` switches.
 
+A line with no `=` clears that property in place (it is rewritten to the empty string) instead of deleting it. Deleting zeroes the record and its trie node, which leaves an allocation hole in `/dev/__properties__`; property-area integrity scans report that hole as resetprop-style tampering, while an empty value reads as unset to value-based checks.
+
 > `usb=none` also sets `persist.sys.usb.config`, so re-enabling USB requires clearing that property (or editing the file and rebooting the device after removing that line).
 
 ---

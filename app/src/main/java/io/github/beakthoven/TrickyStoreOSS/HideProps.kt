@@ -23,11 +23,16 @@ import java.nio.ByteBuffer
  *     recorded as tamper evidence, so a missing property is skipped instead of created.
  *   - In-place rewrites of existing entries normally leave the area mtime untouched.
  *
- * A line with no `=` is a removal directive instead of an assignment: the property is deleted from
- * the area altogether. Some keys cannot be spoofed at all because the only safe state is "absent" —
- * `sys.oem_unlock_allowed` is one of them. `frameworks/base` stopped writing it in Android 16, so
- * a build that still exposes it was written by something outside the platform, and detectors treat
- * any non-empty value as evidence of tampering rather than checking the value itself.
+ * A line with no `=` is a clear directive instead of an assignment: the property is rewritten to the
+ * empty string, never deleted. Some keys cannot be spoofed with a plausible value —
+ * `sys.oem_unlock_allowed` is one of them: `frameworks/base` stopped writing it in Android 16, so a
+ * build that still exposes it was written by something outside the platform, and detectors treat any
+ * non-empty value as evidence of tampering rather than checking the value itself.
+ *
+ * Deleting the entry is the one thing the applier must not do: `resetprop --delete` zeroes the
+ * record and its trie node in place, and the resulting allocation hole inside the property area is
+ * exactly what property-area integrity scans report as resetprop-style tampering. Clearing keeps the
+ * layout identical to the build's own and only changes the bytes a value-based check reads as unset.
  *
  * The whole config is resolved once at startup and applied in a single shell invocation: properties
  * whose value already matches are skipped outright, so the cost is a couple of fork/execs per boot
@@ -53,7 +58,7 @@ object HideProps {
     private class Note(val level: Int, val message: String)
 
     /** The planner's decision: what to log, what to run, and what the summary line should say. */
-    private class Plan(val notes: List<Note>, val script: String, val changed: Int, val removed: Int)
+    private class Plan(val notes: List<Note>, val script: String, val changed: Int, val cleared: Int)
 
     /** Applies the global spoofing once at boot; a missing [CONFIG_FILE] is a no-op. */
     fun apply() {
@@ -80,7 +85,7 @@ object HideProps {
         // An empty script means there is nothing to apply at all: every assignment was already in
         // place, every key was skipped, or the config only held behaviour switches. Do not fork.
         if (plan.script.isEmpty()) return
-        Logger.i("Applying boot property spoofing (${plan.changed} properties changed, ${plan.removed} removed)")
+        Logger.i("Applying boot property spoofing (${plan.changed} properties changed, ${plan.cleared} cleared)")
         runShell(plan.script)
     }
 
@@ -97,7 +102,7 @@ object HideProps {
 
     /**
      * Decodes the planner's response blob:
-     * `[notes][u32 scriptLen][script][u32 changed][u32 removed]`, with the notes section itself
+     * `[notes][u32 scriptLen][script][u32 changed][u32 cleared]`, with the notes section itself
      * `[u32 count]{ [u8 level][u32 len][message] }`.
      *
      * The count is validated against the remaining bytes before it is used for an allocation: the
@@ -118,9 +123,9 @@ object HideProps {
         val script = buffer.readLengthPrefixed().toString(Charsets.UTF_8)
         require(buffer.remaining() >= 8) { "truncated native hide_props counters" }
         val changed = buffer.int
-        val removed = buffer.int
-        require(changed >= 0 && removed >= 0) { "negative native hide_props counter" }
-        return Plan(notes, script, changed, removed)
+        val cleared = buffer.int
+        require(changed >= 0 && cleared >= 0) { "negative native hide_props counter" }
+        return Plan(notes, script, changed, cleared)
     }
 
     private fun ByteBuffer.readLengthPrefixed(): ByteArray {

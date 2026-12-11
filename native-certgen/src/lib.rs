@@ -273,7 +273,7 @@ pub extern "system" fn Java_io_github_beakthoven_TrickyStoreOSS_NativeCertGen_na
 }
 
 /// Plans the boot-time global property spoofing and hands the result back without touching the
-/// device. Response blob layout: `[notes][u32 scriptLen][script UTF-8][u32 changed][u32 removed]`,
+/// device. Response blob layout: `[notes][u32 scriptLen][script UTF-8][u32 changed][u32 cleared]`,
 /// where the notes section is `report`'s `[u32 count]` plus entries.
 ///
 /// The native side reads the live properties and probes for `resetprop` itself, but deliberately
@@ -291,7 +291,7 @@ pub extern "system" fn Java_io_github_beakthoven_TrickyStoreOSS_NativeCertGen_na
         report::encode_notes(&outcome.notes, &mut encoder);
         encoder.text(&outcome.script);
         encoder.u32(outcome.changed as u32);
-        encoder.u32(outcome.removed as u32);
+        encoder.u32(outcome.cleared as u32);
         encoder.into_vec()
     });
     byte_array_result(&mut env, result)

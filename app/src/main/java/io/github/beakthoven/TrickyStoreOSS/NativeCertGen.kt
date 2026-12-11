@@ -144,7 +144,7 @@ object NativeCertGen {
      * Plans the boot-time global property spoofing from the text of `hide_props.txt` (see the Rust
      * `hide_props` module) without touching the device.
      *
-     * Returns `[notes][u32 BE scriptLen][script UTF-8][u32 BE changed][u32 BE removed]`, where the
+     * Returns `[notes][u32 BE scriptLen][script UTF-8][u32 BE changed][u32 BE cleared]`, where the
      * notes section is `[u32 BE count]{ [u8 level][u32 BE len][UTF-8 message] }`. The script is the
      * whole plan in one `sh` command; the caller replays the notes through [Logger] and then runs it.
      */

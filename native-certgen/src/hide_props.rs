@@ -11,11 +11,17 @@
 //!     recorded as tamper evidence, so a missing property is skipped instead of created.
 //!   - In-place rewrites of existing entries normally leave the area mtime untouched.
 //!
-//! A line with no `=` is a removal directive instead of an assignment: the property is deleted from
-//! the area altogether. Some keys cannot be spoofed at all because the only safe state is "absent" —
-//! `sys.oem_unlock_allowed` is one of them. `frameworks/base` stopped writing it in Android 16, so a
-//! build that still exposes it was written by something outside the platform, and detectors treat
-//! any non-empty value as evidence of tampering rather than checking the value itself.
+//! A line with no `=` is a clear directive instead of an assignment: the property is rewritten to
+//! the empty string, never deleted from the area. Some keys cannot be spoofed with a plausible
+//! value — `sys.oem_unlock_allowed` is one of them. `frameworks/base` stopped writing it in Android
+//! 16, so a build that still exposes it was written by something outside the platform, and detectors
+//! treat any non-empty value as evidence of tampering rather than checking the value itself.
+//!
+//! Deleting such an entry is the one thing this planner must not do: `resetprop --delete` leaves the
+//! record and its trie node as zeroed space inside `bytes_used`, and property-area integrity scans
+//! report that allocation hole as resetprop-style tampering. Clearing rewrites the value in place, so
+//! the layout keeps exactly the objects the build allocated, while the empty value reads as unset to
+//! value-based checks.
 //!
 //! The whole config is resolved once at startup and applied in a single shell invocation: properties
 //! whose value already matches are skipped outright, so the cost is a couple of fork/execs per boot
@@ -72,7 +78,7 @@ pub trait ShellRunner {
     fn run(&self, script: &str) -> Option<String>;
 }
 
-/// One `hide_props.txt` line: a `Some(value)` assigns, a `None` deletes the property.
+/// One `hide_props.txt` line: a `Some(value)` assigns, a `None` clears the property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
@@ -83,10 +89,10 @@ pub struct Entry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub script: String,
-    /// Properties rewritten (assignments plus fingerprint rewrites), mirroring the Kotlin counter.
+    /// Properties rewritten with a non-empty value (assignments plus fingerprint rewrites).
     pub changed: usize,
-    /// Properties deleted.
-    pub removed: usize,
+    /// Properties rewritten to the empty string.
+    pub cleared: usize,
     pub notes: Vec<Note>,
 }
 
@@ -114,18 +120,28 @@ pub fn apply(text: &str, props: &dyn PropertySource, shell: &dyn ShellRunner) ->
         let name = entry.name.as_str();
         let value = match &entry.value {
             None => {
-                let removed = append_remove(
+                outcome.cleared += append_clear(
                     &mut script,
                     name,
                     resetprop.as_deref(),
                     props,
                     &mut outcome.notes,
                 );
-                outcome.removed += removed;
                 continue;
             }
             Some(value) => value,
         };
+        if value.is_empty() && name.contains('.') {
+            // `name=` is the explicit spelling of the bare-name clear form.
+            outcome.cleared += append_clear(
+                &mut script,
+                name,
+                resetprop.as_deref(),
+                props,
+                &mut outcome.notes,
+            );
+            continue;
+        }
         if name.eq_ignore_ascii_case(ADB_KEY) {
             append_adb(&mut script, value, &mut outcome.notes);
         } else if name.eq_ignore_ascii_case(USB_KEY) {
@@ -180,8 +196,8 @@ pub fn apply(text: &str, props: &dyn PropertySource, shell: &dyn ShellRunner) ->
 
     if !script.is_empty() {
         outcome.notes.push(Note::info(format!(
-            "Applying boot property spoofing ({} properties changed, {} removed)",
-            outcome.changed, outcome.removed
+            "Applying boot property spoofing ({} properties changed, {} cleared)",
+            outcome.changed, outcome.cleared
         )));
         shell.run(&script);
     }
@@ -297,14 +313,17 @@ fn append_usb(
     }
 }
 
-/// Deletes a property from the area entirely (`hide_props.txt` line without `=`).
+/// Clears a property in place (`hide_props.txt` line without `=`, or with an empty value).
 ///
-/// Used for keys whose only safe state is non-existence: rewriting the value cannot help because
-/// the check is "does this property exist", not "what does it hold". An absent key is skipped, so a
-/// second boot on an already-clean device is a no-op and cannot move the area mtime.
+/// The entry is rewritten to the empty string and never deleted. `resetprop --delete` detaches the
+/// record from the trie and zeroes both the record and its node, so the allocation hole it leaves
+/// inside `bytes_used` is exactly what property-area integrity scans look for. Rewriting keeps every
+/// object the build allocated and only changes bytes a value-based check reads as unset.
 ///
-/// Returns 1 when a delete command was emitted, 0 when the key was already absent.
-fn append_remove(
+/// A key that is already undefined or empty is skipped, so a second boot is a no-op.
+///
+/// Returns 1 when a write command was emitted, 0 when there was nothing to clear.
+fn append_clear(
     script: &mut String,
     name: &str,
     resetprop: Option<&str>,
@@ -319,19 +338,20 @@ fn append_remove(
     }
     let Some(resetprop) = resetprop else {
         notes.push(Note::error(format!(
-            "resetprop not found; cannot remove '{name}'"
+            "resetprop not found; cannot clear '{name}'"
         )));
         return 0;
     };
-    if props.get(name).is_none() {
-        return 0;
+    match props.get(name) {
+        // An empty value reads back as undefined through bionic, so this also covers "already
+        // cleared": emitting another write would just touch the area for no visible change.
+        None => 0,
+        Some(value) if value.is_empty() => 0,
+        Some(_) => {
+            script.push_str(&resetprop_command(resetprop, name, ""));
+            1
+        }
     }
-    script.push_str(&format!(
-        "{} --delete {}\n",
-        shell_quote(resetprop),
-        shell_quote(name)
-    ));
-    1
 }
 
 /// Rebuilds every `ro.*.build.fingerprint` from the device's own product identity.
@@ -445,7 +465,7 @@ fn parse_config(text: &str, notes: &mut Vec<Note>) -> Vec<Entry> {
             continue;
         }
         match entry.find('=') {
-            // A name with no `=` is a removal directive: delete the property, do not set it.
+            // A name with no `=` is a clear directive: rewrite the property to the empty string.
             None => entries.push(Entry {
                 name: entry.to_owned(),
                 value: None,
@@ -594,7 +614,7 @@ mod tests {
         let shell = FakeShell::with_resetprop("/data/adb/magisk/resetprop");
         let outcome = apply("ro.debuggable=0\n", &props, &shell);
         assert_eq!(outcome.changed, 1);
-        assert_eq!(outcome.removed, 0);
+        assert_eq!(outcome.cleared, 0);
         assert_eq!(
             outcome.script,
             "'/data/adb/magisk/resetprop' -n 'ro.debuggable' '0'\n"
@@ -639,33 +659,42 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_a_value_deletes_the_property() {
+    fn a_line_without_a_value_clears_the_property_in_place() {
         let props = FakeProperties::new(&[("sys.oem_unlock_allowed", "1")]);
         let shell = FakeShell::with_resetprop("resetprop");
         let outcome = apply("sys.oem_unlock_allowed\n", &props, &shell);
-        assert_eq!(outcome.removed, 1);
+        assert_eq!(outcome.cleared, 1);
         assert_eq!(outcome.changed, 0);
+        // Rewritten, not deleted: a delete would leave an allocation hole in the property area.
         assert_eq!(
             outcome.script,
-            "'resetprop' --delete 'sys.oem_unlock_allowed'\n"
+            "'resetprop' -n 'sys.oem_unlock_allowed' ''\n"
         );
+        // `name=` is the explicit spelling of the same directive.
+        let explicit = apply("sys.oem_unlock_allowed=\n", &props, &shell);
+        assert_eq!(explicit.cleared, 1);
+        assert_eq!(explicit.script, "'resetprop' -n 'sys.oem_unlock_allowed' ''\n");
     }
 
     #[test]
-    fn deleting_an_absent_property_emits_nothing() {
-        let props = FakeProperties::new(&[]);
+    fn clearing_an_absent_or_empty_property_emits_nothing() {
         let shell = FakeShell::with_resetprop("resetprop");
-        let outcome = apply("sys.oem_unlock_allowed\n", &props, &shell);
-        assert_eq!(outcome.removed, 0);
-        assert!(outcome.script.is_empty());
+        for props in [
+            FakeProperties::new(&[]),
+            FakeProperties::new(&[("ro.a", "")]),
+        ] {
+            let outcome = apply("ro.a\nro.a=\n", &props, &shell);
+            assert_eq!(outcome.cleared, 0);
+            assert!(outcome.script.is_empty());
+        }
     }
 
     #[test]
-    fn a_dotless_removal_target_is_rejected() {
+    fn a_dotless_clear_target_is_rejected() {
         let props = FakeProperties::new(&[]);
         let shell = FakeShell::with_resetprop("resetprop");
         let outcome = apply("adb\n", &props, &shell);
-        assert_eq!(outcome.removed, 0);
+        assert_eq!(outcome.cleared, 0);
         assert_eq!(
             notes_of(&outcome, crate::report::Level::Warn),
             vec!["hide_props: 'adb' has no value and is not a property name; ignoring".to_owned()]

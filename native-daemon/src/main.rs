@@ -167,9 +167,9 @@ fn apply_hide_props(data_dir: &Path) {
         Some(output) => {
             let trimmed = output.trim();
             log::info(format!(
-                "Applied {} property change(s), removed {}; resetprop said: {}",
+                "Applied {} property change(s), cleared {}; resetprop said: {}",
                 outcome.changed,
-                outcome.removed,
+                outcome.cleared,
                 if trimmed.is_empty() {
                     "(nothing)"
                 } else {
@@ -179,8 +179,8 @@ fn apply_hide_props(data_dir: &Path) {
         }
         None => {
             log::warn(format!(
-                "Applying {} property change(s) / {} removal(s) failed; the script ran but exited non-zero",
-                outcome.changed, outcome.removed
+                "Applying {} property change(s) / {} clear(s) failed; the script ran but exited non-zero",
+                outcome.changed, outcome.cleared
             ));
             replay_steps(&outcome.script);
         }
