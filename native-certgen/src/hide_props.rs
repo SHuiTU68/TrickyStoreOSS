@@ -10,6 +10,11 @@
 //!     property the build never defined (e.g. `sys.oem_unlock_allowed` on Android 16+). Both are
 //!     recorded as tamper evidence, so a missing property is skipped instead of created.
 //!   - In-place rewrites of existing entries normally leave the area mtime untouched.
+//!   - Long values are only rewritten when this run actually changes an identity property they are
+//!     composed from. A `ro.*` value above `PROP_VALUE_MAX` is stored out of line, and `resetprop`
+//!     implements a long write as delete-then-add, which leaves a zeroed `prop_info` behind. OEM
+//!     partition fingerprints legitimately differ from a global composition, so re-composing them
+//!     without an identity change would create both a misdescribed build and a property-area hole.
 //!
 //! A line with no `=` is a clear directive instead of an assignment: the property is rewritten to
 //! the empty string, never deleted from the area. Some keys cannot be spoofed with a plausible
@@ -354,14 +359,20 @@ fn append_clear(
     }
 }
 
-/// Rebuilds every `ro.*.build.fingerprint` from the device's own product identity.
+/// Builds every `ro.*.build.fingerprint` this build defines from the device's own product identity.
 ///
 /// A fingerprint is not a free-form string: it is `brand/product/device:release/id/incremental:
 /// type/tags`, and a detector can cross-check each segment against the `ro.product.*` properties it
 /// claims to describe. Hard-coding some other device's fingerprint therefore *creates* the
 /// inconsistency it was meant to hide, so the value is composed here instead — from the very
-/// properties this run just installed. The result is by construction self-consistent, and it only
-/// differs from what the build shipped when the config actually changed the product identity.
+/// properties this run just installed.
+///
+/// Composition alone is not enough to justify a write. OEM builds frequently give the system and
+/// vendor partitions their own incremental or product spelling, so their fingerprints legitimately
+/// differ from a global-identity composition; rewriting them would both misdescribe the build and
+/// leave a property-area hole, because a fingerprint exceeds `PROP_VALUE_MAX` and `resetprop`
+/// implements a long `ro.*` write as delete-then-add. Nothing is rewritten unless this run actually
+/// changes one of the identity properties the fingerprint is composed from.
 ///
 /// Returns the number of fingerprint properties rewritten.
 fn append_fingerprints(
@@ -387,6 +398,15 @@ fn append_fingerprints(
     let Some(tags) = effective(configured, props, "ro.build.tags") else {
         return missing_build_identity(notes);
     };
+    let build_identity_changed = [
+        "ro.build.version.release",
+        "ro.build.id",
+        "ro.build.version.incremental",
+        "ro.build.type",
+        "ro.build.tags",
+    ]
+    .iter()
+    .any(|key| configured_changes(configured, props, key));
 
     let mut rewritten = 0;
     for (fingerprint_property, product_prefix) in FINGERPRINT_PROPERTIES {
@@ -399,6 +419,15 @@ fn append_fingerprints(
             )));
             continue;
         };
+        let product_identity_changed = ["brand", "name", "device"].iter().any(|field| {
+            configured_changes(configured, props, &format!("{product_prefix}.{field}"))
+        });
+        if !build_identity_changed && !product_identity_changed {
+            notes.push(Note::debug(format!(
+                "leaving '{fingerprint_property}' alone: this run does not change its identity"
+            )));
+            continue;
+        }
         let current = props.get(fingerprint_property);
         let composed =
             format!("{brand}/{product}/{device}:{release}/{id}/{incremental}:{build_type}/{tags}");
@@ -420,6 +449,21 @@ fn append_fingerprints(
         }
     }
     rewritten
+}
+
+/// Whether this run installs a different value for `key` than the build already reports.
+///
+/// A key the config does not mention is not a change, even if the build's own value differs from
+/// the module's idea of a correct one: the module only edits what it is asked to edit.
+fn configured_changes(
+    configured: &HashMap<String, String>,
+    props: &dyn PropertySource,
+    key: &str,
+) -> bool {
+    match configured.get(key) {
+        Some(value) => props.get(key).as_deref() != Some(value.as_str()),
+        None => false,
+    }
 }
 
 fn missing_build_identity(notes: &mut Vec<Note>) -> usize {
@@ -856,6 +900,34 @@ mod tests {
             0
         );
         assert_eq!(outcome.script.matches("build.fingerprint").count(), 1);
+    }
+
+    #[test]
+    fn the_fingerprint_chain_leaves_oem_fingerprints_alone_without_identity_changes() {
+        let props = FakeProperties::new(&[
+            ("ro.build.version.release", "17"),
+            ("ro.build.id", "CP2A"),
+            ("ro.build.version.incremental", "V1"),
+            ("ro.build.type", "user"),
+            ("ro.build.tags", "release-keys"),
+            ("ro.product.brand", "oplus"),
+            ("ro.product.name", "ossi"),
+            ("ro.product.device", "ossi"),
+            // An OEM fingerprint whose partition-specific incremental differs from the global one.
+            // Re-composing it would change a value this run was never asked to change, and a long
+            // `ro.*` rewrite is delete-then-add, which leaves a property-area hole.
+            (
+                "ro.build.fingerprint",
+                "oplus/ossi/ossi:17/CP2A/V1-old:user/release-keys",
+            ),
+        ]);
+        let shell = FakeShell::with_resetprop("resetprop");
+        let outcome = apply("fp=on\n", &props, &shell);
+        assert_eq!(outcome.changed, 0);
+        assert!(outcome.script.is_empty());
+        let expected =
+            "leaving 'ro.build.fingerprint' alone: this run does not change its identity".to_owned();
+        assert!(notes_of(&outcome, crate::report::Level::Debug).contains(&expected));
     }
 
     #[test]

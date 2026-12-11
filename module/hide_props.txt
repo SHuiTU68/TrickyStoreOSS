@@ -53,8 +53,13 @@ ro.boot.selinux=enforcing
 # supposed to hide. `fp=on` therefore composes the value at boot from the properties this file sets,
 # which makes the chain self-consistent by construction, and rewrites only the fingerprints this build
 # already defines (`ro.build`, `ro.system.build`, `ro.system_ext.build`, `ro.vendor.build`,
-# `ro.odm.build`, `ro.product.build`, `ro.bootimage.build`). When the composition matches what the
-# device already reports nothing is written, so this stays a no-op unless the identity above changes.
+# `ro.odm.build`, `ro.product.build`, `ro.bootimage.build`).
+#
+# Nothing is rewritten unless one of the identity properties above actually changes value. OEM builds
+# give the system and vendor partitions their own product spelling or incremental, so their
+# fingerprints legitimately differ from a global composition; re-composing one would change a value
+# this file never touched, and every long `ro.*` rewrite is delete-then-add in resetprop, which leaves
+# a property-area hole. With no identity change the chain is a no-op.
 fp=on
 
 # --- Boot hardening ---
